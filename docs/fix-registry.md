@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1043, #1441 macOS: eliminate avoidable virtiofs FUSE requests and add FSEvents-backed bind-mount cache lease (unreleased)
+- Fixes: #1043, #1441 (macOS bind mounts repeatedly asked the host for metadata on writes, closes, directory changes and opens. Patch 0020 skips redundant capability, ACL, flush and stat requests while preserving dirty page writeback. It caches metadata for up to 15 seconds while FSEvents covers all local bind roots. Changes to watched roots or lost events revoke the lease. Symlinks and negative entries retain Apple's one-second timeout. Set `KIRI_NO_BIND_CACHE=1` to disable the extended lease. The guest keeps `LOOKUP_CREATE` revalidation from #1002 so an append after a host-side replacement writes to the new file.)
+- Caused: none known
+- Caused by: #382, #415 (unconditional `fuse_do_getattr()` on warm `open()`/`opendir()` in patch 0009)
+- Check: `bind-fast-cache`, `crates/kiri/src/daemon/watch.rs::lost_events_flag_triggers_epoch_invalidation`, `crates/kiri-init/src/linux/fsnotify.rs::pins_hold_a_roots_directories_but_not_symlinks_or_skipped_trees`, `guest/kernel/patches/0020-virtiofs-fast-bind-mounts.patch`
+
 ### #1443 Guest kernel: a `chown` or `chgrp` on a macOS bind mount outlives the VM (unreleased)
 - Fixes: #1442 (Apple's virtiofs server accepts a chown without storing it; patches 0009 and 0015 kept the owner on the guest inode, in the VM's memory only. After a VM restart every chowned file was the caller's again: root saw `0:0`, a file chowned and `chmod 600` was readable by every user, and images that fix ownership at start (the postgres entrypoint's `find ! -user postgres -exec chown`, paperless-ngx, linuxserver.io images) chowned their whole bind-mounted tree on every boot. Patch 0019 also stores `uid:gid` in the Mac file's `trusted.kiri.owner` extended attribute (covering both `chown` and gid-only `chown(-1, gid)` / `chgrp`, symlink `lchown`, and cross-directory `mv`/`ln`), and marks the direct parent directory with a `+` suffix (`+` or `uid:gid+`) in the same attribute so un-chowned directories mark their non-directory children loaded during `LOOKUP`/`READDIRPLUS` with zero per-file `FUSE_GETXATTR` round-trips and intact RCU path walks. `trusted.*` needs `CAP_SYS_ADMIN` in the VM, strict parsing rejects malformed trailing values, `listxattr` hides the attribute in both size-query and listing passes, privileged `setxattr`/`removexattr` keeps the cached inode in sync, and volumes without extended attributes keep the owner in memory, as before)
 - Caused: none known
@@ -788,7 +794,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #382, #415 Guest kernel: persist explicit `chown` ownership on virtiofs inodes and enable close-to-open page/dir caching with 1 MiB read-ahead (unreleased)
 - Fixes: #382 `chown` on macOS bind mounts returns 0 without updating file owner, breaking subsequent `chmod` (`initdb`, PostgreSQL, npm) as that user; #415 Slow small-file read throughput on macOS virtiofs bind mounts
-- Caused: #1152 (patch 0009's `FOPEN_CACHE_DIR` on Apple's virtiofs server: a directory listing in a container lost entries that never changed, or returned them twice, while other entries in the directory were created, renamed or removed; fixed by patch 0016)
+- Caused: #1152 (patch 0009's `FOPEN_CACHE_DIR` on Apple's virtiofs server: a directory listing in a container lost entries that never changed, or returned them twice, while other entries in the directory were created, renamed or removed; fixed by patch 0016); #1043, #1441 (unconditional `fuse_do_getattr()` on warm `open()`/`opendir()` added an extra round trip per open even when FSEvents kept metadata fresh)
 - Caused by: -
 - Check: `bind-chown-chmod`
 

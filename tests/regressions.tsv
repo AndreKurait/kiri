@@ -797,3 +797,8 @@ crash-rm-unblocks	#1444	attached docker run --rm hung after kiri-init stopped un
 crash-logs-reason	#1444	unexpected host agent stop logged without a reason= diagnostic field
 parallel-15-load	#1444	15 parallel containers with concurrent exec, stats, --rm churn, and kill during volume fill must complete cleanly
 parallel-15-no-disconnect	#1444	heavy parallel container load must not trigger VmLink disconnecting the host agent
+bind-fast-cache	#1441	macOS virtiofs fast bind mount optimizations (SB_NOSEC/S_NOSEC, no_flush, no_statx, parent mode preservation, FSEvents-backed cache lease) keep mmap close flush, host edit/dir coherence, and SQLite durability intact
+crates/kiri/src/daemon/watch.rs::lost_events_flag_triggers_epoch_invalidation	#1441	FSEvents dropped/lost event flags must signal epoch invalidation so extended bind-mount cache leases never serve stale entries
+crates/kiri-init/src/linux/fsnotify.rs::pins_hold_a_roots_directories_but_not_symlinks_or_skipped_trees	#1441	kiri-init fsnotify validator accepts L/E lease control lines only for /mnt/mac and rejects subpaths or host paths
+crates/kiri-init/src/linux/fsnotify.rs::pending_overflow_triggers_epoch_expire_instead_of_dropping_silently	#1441	dropping /mnt/mac lines when Pending hits MAX_PENDING must arm an E epoch revocation so cached entries never stay stale for 15 s
+guest/kernel/patches/0020-virtiofs-fast-bind-mounts.patch	#1043	macOS virtiofs bind mount FUSE overhead (xattr capability/ACL checks, FUSE_FLUSH, FUSE_STATX, parent GETATTR, 1 s TTL) slowed npm/composer/git workloads on bind mounts
