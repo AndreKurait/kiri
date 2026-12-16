@@ -3632,6 +3632,55 @@ section "errors"
 t bad-image-name "invalid" $D run --rm 'UPPER/case' true
 code no-such-image-pull 125 $D run --rm "$KIRI_REG/kiri-test/no-such-image:none" true
 
+# Live guest RAM reclaim under HVF (#1439): allocating 512 MiB of random data
+# in a container tmpfs and releasing it must reclaim >= 250 MiB of the macOS
+# daemon's resident RSS while keeping phys_footprint compact and the VM awake
+# (gated on KIRI_VMM=hvf so default Virtualization.framework runs skip cleanly).
+if [ "${KIRI_VMM:-}" = "hvf" ]; then
+  only mac t vm-hvf-live-reclaim "reclaimed=ok" env D="$D" SOCK="$SOCK" bash -c '
+    dpid=$(lsof -t "$SOCK" 2>/dev/null | head -1)
+    [ -n "$dpid" ] || dpid=$(pgrep -f "kiri daemon" | head -1)
+    [ -n "$dpid" ] || { echo "no daemon pid"; exit 1; }
+    rss_mib() {
+      local kb; kb=$(ps -o rss= -p "$dpid" 2>/dev/null | tr -d " ")
+      [ -n "$kb" ] && echo $((kb / 1024)) || echo -1
+    }
+    fp_mib() {
+      footprint -p "$dpid" 2>/dev/null | python3 -c "
+import re, sys
+s = sys.stdin.read()
+m = re.search(r\"Footprint:\s*([0-9.]+)\s*([KMG]?B)\", s)
+if not m: print(-1); sys.exit(0)
+v, u = float(m.group(1)), m.group(2)
+mult = {\"B\": 1/(1024*1024), \"KB\": 1/1024, \"MB\": 1, \"GB\": 1024}.get(u, 1)
+print(int(v * mult))
+"
+    }
+    before_rss=$(rss_mib)
+    before_fp=$(fp_mib)
+    cid=$($D run -d --tmpfs /ram:rw,size=600m alpine sh -c "dd if=/dev/urandom of=/ram/balloon.bin bs=1M count=512 2>/dev/null; echo ready > /ram/ready; sleep 60")
+    for _ in $(seq 60); do
+      $D exec "$cid" test -f /ram/ready 2>/dev/null && break
+      sleep 0.2
+    done
+    peak_rss=$(rss_mib)
+    $D rm -f "$cid" >/dev/null 2>&1
+    after_rss=$peak_rss
+    for _ in $(seq 30); do
+      sleep 1
+      cur=$(rss_mib)
+      [ "$cur" -gt 0 ] && [ "$cur" -lt "$after_rss" ] && after_rss=$cur
+      [ $((peak_rss - after_rss)) -ge 250 ] && break
+    done
+    after_fp=$(fp_mib)
+    if [ "$before_rss" -gt 0 ] && [ $((peak_rss - before_rss)) -ge 300 ] && [ $((peak_rss - after_rss)) -ge 250 ] && [ "$after_fp" -gt 0 ] && [ "$after_fp" -le $((before_fp + 256)) ]; then
+      echo "reclaimed=ok before_rss=${before_rss}MiB peak_rss=${peak_rss}MiB after_rss=${after_rss}MiB before_fp=${before_fp}MiB after_fp=${after_fp}MiB"
+    else
+      echo "before_rss=${before_rss}MiB peak_rss=${peak_rss}MiB after_rss=${after_rss}MiB delta_rss=$((peak_rss - after_rss))MiB before_fp=${before_fp}MiB after_fp=${after_fp}MiB"
+    fi
+  '
+fi
+
 cleanup
 
 if [ "${SOAK:-0}" -gt 0 ]; then

@@ -83,7 +83,26 @@ impl StopReason {
 }
 
 #[derive(Debug)]
-pub struct Vm {
+pub struct Vm(VmBackend);
+
+enum VmBackend {
+    Vz(VzVm),
+    #[cfg(target_arch = "aarch64")]
+    Hvf(crate::hvf::HvfVm),
+}
+
+impl std::fmt::Debug for VmBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Vz(_) => f.write_str("VmBackend::Vz"),
+            #[cfg(target_arch = "aarch64")]
+            Self::Hvf(_) => f.write_str("VmBackend::Hvf"),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct VzVm {
     queue: DispatchRetained<DispatchQueue>,
     inner: Option<OnQueue<Inner>>,
     events: Receiver<Event>,
@@ -168,13 +187,120 @@ impl ConnectionOwner {
 
 impl Vm {
     pub fn is_supported() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        if crate::hvf::enabled_by_env() {
+            return crate::hvf::is_supported();
+        }
         // SAFETY: a class property with no preconditions.
         unsafe { VZVirtualMachine::isSupported() }
     }
 
-    /// Builds, validates and starts the VM. Returns once Virtualization.framework
-    /// reports the VM running; the guest connects later as an [`Event`].
-    pub fn start(mut cfg: Config) -> io::Result<Vm> {
+    /// Builds, validates and starts the VM. Returns once the backend reports
+    /// the VM running; the guest connects later as an [`Event`].
+    pub fn start(cfg: Config) -> io::Result<Vm> {
+        #[cfg(target_arch = "aarch64")]
+        if crate::hvf::enabled_by_env() {
+            return crate::hvf::HvfVm::start(cfg).map(|h| Vm(VmBackend::Hvf(h)));
+        }
+        VzVm::start(cfg).map(|v| Vm(VmBackend::Vz(v)))
+    }
+
+    /// Waits up to `timeout` for the next event.
+    pub fn next_event(&self, timeout: Duration) -> Option<Event> {
+        match &self.0 {
+            VmBackend::Vz(v) => v.next_event(timeout),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => h.next_event(timeout),
+        }
+    }
+
+    /// Shared handle populated when the backend reports VM stop, so the daemon
+    /// can log the hypervisor error without locking the `Vm`.
+    pub fn stop_reason_handle(&self) -> StopReason {
+        let reason = match &self.0 {
+            VmBackend::Vz(v) => v.stop_reason.clone(),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => h.stop_reason(),
+        };
+        StopReason { reason }
+    }
+
+    /// Stops the VM immediately, like pulling the power cord. Prefer asking the
+    /// guest to power off; this is the fallback.
+    pub fn force_stop(&self) {
+        match &self.0 {
+            VmBackend::Vz(v) => v.force_stop(),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => h.force_stop(),
+        }
+    }
+
+    /// Confirms shutdown and releases resources before a successor opens its disk.
+    pub fn retire(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
+        match &mut self.0 {
+            VmBackend::Vz(v) => v.retire(graceful, forced),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => h.retire(graceful, forced),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        match &self.0 {
+            VmBackend::Vz(v) => v.is_running(),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => h.is_running(),
+        }
+    }
+
+    /// Asks the guest (through the balloon) to run in `bytes` of memory. The
+    /// guest gives the rest back to macOS. Returns the previous target.
+    pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
+        match &self.0 {
+            VmBackend::Vz(v) => v.set_memory_target(bytes),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => h.set_memory_target(bytes),
+        }
+    }
+
+    /// Accepts guest-initiated connections on `port`, passing each one to
+    /// `handler` as a stream that releases its connection when dropped.
+    pub fn listen(&self, port: u32, handler: Handler) -> io::Result<()> {
+        match &self.0 {
+            VmBackend::Vz(v) => v.listen(port, handler),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => {
+                let handler = Arc::new(handler);
+                h.listen(
+                    port,
+                    Arc::new(move |fd| {
+                        let stream = VsockStream { fd, vz: None };
+                        let h = Arc::clone(&handler);
+                        std::thread::spawn(move || h(stream));
+                    }),
+                )
+            }
+        }
+    }
+
+    /// Opens a stream to a port the guest listens on.
+    pub fn connect(&self, port: u32) -> io::Result<VsockStream> {
+        self.connector().connect(port)
+    }
+
+    /// What opens streams to the guest's ports from any thread, while the
+    /// `Vm` itself is kept elsewhere: a connect waits on the guest, so
+    /// holding the `Vm` meanwhile would make connects take turns.
+    pub fn connector(&self) -> Connector {
+        match &self.0 {
+            VmBackend::Vz(v) => v.connector(),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => Connector(ConnectorInner::Hvf(h.connector())),
+        }
+    }
+}
+
+impl VzVm {
+    fn start(mut cfg: Config) -> io::Result<VzVm> {
         let console_master = cfg.console.take();
         let retry_deadline = Instant::now() + Duration::from_secs(5);
         let mut backoff = Duration::from_millis(25);
@@ -209,7 +335,7 @@ impl Vm {
         }
     }
 
-    fn start_once(cfg: Config) -> io::Result<Vm> {
+    fn start_once(cfg: Config) -> io::Result<VzVm> {
         let queue = DispatchQueue::new("dev.kiri.vm", DispatchQueueAttr::SERIAL);
         let (tx, events) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -235,7 +361,7 @@ impl Vm {
         });
         let inner = built.expect("build ran synchronously")?;
         let connection = Arc::new(ConnectionOwner { queue: queue.clone(), vm: RwLock::new(Some(OnQueue(inner.0.vm.clone()))) });
-        let vm = Vm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection), stop_reason };
+        let vm = VzVm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection), stop_reason };
         match started_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => Ok(vm),
             Ok(Err(e)) => Err(io::Error::other(format!("VM failed to start: {e}"))),
@@ -243,20 +369,11 @@ impl Vm {
         }
     }
 
-    /// Waits up to `timeout` for the next event.
-    pub fn next_event(&self, timeout: Duration) -> Option<Event> {
+    fn next_event(&self, timeout: Duration) -> Option<Event> {
         self.events.recv_timeout(timeout).ok()
     }
 
-    /// Shared handle populated when Virtualization.framework reports VM stop, so
-    /// the daemon can log the hypervisor error without locking the `Vm`.
-    pub fn stop_reason_handle(&self) -> StopReason {
-        StopReason { reason: self.stop_reason.clone() }
-    }
-
-    /// Stops the VM immediately, like pulling the power cord. Prefer asking the
-    /// guest to power off; this is the fallback.
-    pub fn force_stop(&self) {
+    fn force_stop(&self) {
         let _ = self.force_stop_checked(Duration::from_secs(10));
     }
 
@@ -332,13 +449,12 @@ impl Vm {
     }
 }
 
-/// A host-initiated vsock stream into the guest. The framework closes the
-/// socket when its connection object is released, so the object lives as
-/// long as this, and is released on the VM's queue when this drops.
+/// A host-initiated vsock stream into the guest. Under Virtualization.framework
+/// the framework closes the socket when its connection object is released, so
+/// the object lives as long as this and is released on the VM's queue on drop.
 pub struct VsockStream {
     pub fd: OwnedFd,
-    conn: Option<OnQueue<Retained<VZVirtioSocketConnection>>>,
-    queue: DispatchRetained<DispatchQueue>,
+    vz: Option<(OnQueue<Retained<VZVirtioSocketConnection>>, DispatchRetained<DispatchQueue>)>,
 }
 
 impl std::fmt::Debug for VsockStream {
@@ -349,8 +465,8 @@ impl std::fmt::Debug for VsockStream {
 
 impl Drop for VsockStream {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            self.queue.exec_async(move || {
+        if let Some((conn, queue)) = self.vz.take() {
+            queue.exec_async(move || {
                 // SAFETY: on the VM's queue, as the framework requires; closes
                 // the framework's own descriptor even when VZVirtioSocketDevice
                 // still retains an accepted guest connection (#1077).
@@ -365,10 +481,8 @@ impl Drop for VsockStream {
 /// queue, so it should hand the stream to a thread and return.
 pub type Handler = Box<dyn Fn(VsockStream) + Send + Sync>;
 
-impl Vm {
-    /// Asks the guest (through the balloon) to run in `bytes` of memory. The
-    /// guest gives the rest back to macOS. Returns the previous target.
-    pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
+impl VzVm {
+    fn set_memory_target(&self, bytes: u64) -> Option<u64> {
         let inner = OnQueue(&self.inner.as_ref()?.0);
         let mut previous = None;
         let out = OnQueue(&mut previous);
@@ -385,9 +499,7 @@ impl Vm {
         previous
     }
 
-    /// Accepts guest-initiated connections on `port`, passing each one to
-    /// `handler` as a stream that releases its connection when dropped.
-    pub fn listen(&self, port: u32, handler: Handler) -> io::Result<()> {
+    fn listen(&self, port: u32, handler: Handler) -> io::Result<()> {
         if self.closing.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "the VM is retiring"));
         }
@@ -414,24 +526,22 @@ impl Vm {
         result
     }
 
-    /// Opens a stream to a port the guest listens on.
-    pub fn connect(&self, port: u32) -> io::Result<VsockStream> {
-        self.connector().connect(port)
+    fn connector(&self) -> Connector {
+        Connector(ConnectorInner::Vz {
+            owner: self.connection.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            closing: self.closing.clone(),
+        })
     }
+}
 
-    /// What opens streams to the guest's ports from any thread, while the
-    /// `Vm` itself is kept elsewhere: a connect waits on the guest, so
-    /// holding the `Vm` meanwhile would make connects take turns.
-    pub fn connector(&self) -> Connector {
-        Connector { owner: self.connection.as_ref().map(Arc::downgrade).unwrap_or_default(), closing: self.closing.clone() }
-    }
+enum ConnectorInner {
+    Vz { owner: Weak<ConnectionOwner>, closing: Arc<AtomicBool> },
+    #[cfg(target_arch = "aarch64")]
+    Hvf(crate::hvf::HvfConnector),
 }
 
 /// Opens streams to a VM's guest ports (`Vm::connector`).
-pub struct Connector {
-    owner: Weak<ConnectionOwner>,
-    closing: Arc<AtomicBool>,
-}
+pub struct Connector(ConnectorInner);
 
 impl std::fmt::Debug for Connector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -442,12 +552,20 @@ impl std::fmt::Debug for Connector {
 impl Connector {
     /// Opens a stream to a port the guest listens on.
     pub fn connect(&self, port: u32) -> io::Result<VsockStream> {
-        if self.closing.load(Ordering::Acquire) {
+        let (owner, closing) = match &self.0 {
+            ConnectorInner::Vz { owner, closing } => (owner, closing),
+            #[cfg(target_arch = "aarch64")]
+            ConnectorInner::Hvf(h) => {
+                let fd = h.connect(port)?;
+                return Ok(VsockStream { fd, vz: None });
+            }
+        };
+        if closing.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "the VM is retiring"));
         }
-        let Some(owner) = self.owner.upgrade() else { return Err(io::Error::other("VM is gone")) };
+        let Some(owner) = owner.upgrade() else { return Err(io::Error::other("VM is gone")) };
         let vm = owner.vm.read().unwrap_or_else(|e| e.into_inner());
-        if self.closing.load(Ordering::Acquire) {
+        if closing.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "the VM is retiring"));
         }
         let Some(vm) = vm.as_ref() else { return Err(io::Error::other("VM is gone")) };
@@ -486,11 +604,11 @@ impl Connector {
         }
         // SAFETY: `fd` is a fresh descriptor that nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Ok(VsockStream { fd, conn: Some(conn), queue: owner.queue.clone() })
+        Ok(VsockStream { fd, vz: Some((conn, owner.queue.clone())) })
     }
 }
 
-impl Drop for Vm {
+impl Drop for VzVm {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
         if self.is_running() {
@@ -536,9 +654,13 @@ pub fn rosetta_installed() -> bool {
 /// Whether Apple's Virtualization.framework supports nested virtualization
 /// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+).
 /// Uses a runtime selector check so macOS 12.3-14.x never crashes (#1437).
+/// Never with Kiri's own Hypervisor.framework backend, which has no EL2.
 pub fn nested_virtualization_supported() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
+        if crate::hvf::enabled_by_env() {
+            return false;
+        }
         use objc2::ClassType;
         // SAFETY: `respondsToSelector:` and `isNestedVirtualizationSupported`
         // are class methods with no side effects.
@@ -559,6 +681,9 @@ pub fn nested_virtualization_supported() -> bool {
 pub fn nested_virtualization_unsupported_reason() -> &'static str {
     #[cfg(target_arch = "aarch64")]
     {
+        if crate::hvf::enabled_by_env() {
+            return crate::hvf::NO_NESTED_VIRTUALIZATION;
+        }
         "requires Apple M3 or newer and macOS 15 or newer"
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -778,7 +903,7 @@ define_class!(
             }
             // SAFETY: `fd` is a fresh descriptor that nothing else owns.
             let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            let stream = VsockStream { fd, conn: Some(OnQueue(conn.retain())), queue: self.ivars().queue.clone() };
+            let stream = VsockStream { fd, vz: Some((OnQueue(conn.retain()), self.ivars().queue.clone())) };
             (self.ivars().handler)(stream);
             Bool::YES
         }
